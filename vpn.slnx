@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="vpn.vcxproj" Id="44ac99fe-6be6-4f0a-a110-92d6b7032582" />
+</Solution>
