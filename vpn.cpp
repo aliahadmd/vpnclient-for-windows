@@ -4,10 +4,13 @@
 #include "framework.h"
 #include "vpn.h"
 #include <string>
+#include <vector>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #define MAX_LOADSTRING 100
+#define MAX_SAVED_CONFIGS 10
 
 // Control IDs
 #define IDC_BTN_BROWSE      1001
@@ -16,6 +19,12 @@
 #define IDC_EDIT_CONFIG     1004
 #define IDC_STATIC_STATUS   1005
 #define IDC_EDIT_LOG        1006
+#define IDC_COMBO_CONFIGS   1007
+#define IDC_BTN_SAVE        1008
+#define IDC_BTN_REMOVE      1009
+
+// Registry key for saving configs
+#define REG_KEY_PATH L"SOFTWARE\\OpenVPNClient"
 
 // Global Variables
 HINSTANCE hInst;
@@ -35,7 +44,13 @@ HWND g_hBtnConnect = NULL;
 HWND g_hBtnDisconnect = NULL;
 HWND g_hStaticStatus = NULL;
 HWND g_hEditLog = NULL;
+HWND g_hComboConfigs = NULL;
+HWND g_hBtnSave = NULL;
+HWND g_hBtnRemove = NULL;
 HBRUSH g_hBrushBg = NULL;
+
+// Saved configs
+std::vector<std::wstring> g_savedConfigs;
 
 // Forward declarations
 ATOM MyRegisterClass(HINSTANCE hInstance);
@@ -48,6 +63,11 @@ void DisconnectVPN(HWND hWnd);
 void UpdateStatus(HWND hWnd, const wchar_t* status, COLORREF color);
 void AppendLog(const wchar_t* text);
 void ReadPipeOutput();
+void LoadSavedConfigs();
+void SaveConfigToRegistry();
+void RemoveSelectedConfig();
+void UpdateComboBox();
+void SelectConfig(int index);
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     _In_opt_ HINSTANCE hPrevInstance,
@@ -125,6 +145,134 @@ void UpdateStatusText(const wchar_t* text)
     InvalidateRect(g_hStaticStatus, NULL, TRUE);
 }
 
+// Get just the filename from a full path
+std::wstring GetFileName(const std::wstring& path)
+{
+    size_t pos = path.find_last_of(L"\\/");
+    if (pos != std::wstring::npos)
+        return path.substr(pos + 1);
+    return path;
+}
+
+void LoadSavedConfigs()
+{
+    g_savedConfigs.clear();
+    
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY_PATH, 0, KEY_READ, &hKey) == ERROR_SUCCESS)
+    {
+        for (int i = 0; i < MAX_SAVED_CONFIGS; i++)
+        {
+            wchar_t valueName[32];
+            swprintf_s(valueName, L"Config%d", i);
+            
+            wchar_t path[MAX_PATH];
+            DWORD size = sizeof(path);
+            if (RegQueryValueExW(hKey, valueName, NULL, NULL, (LPBYTE)path, &size) == ERROR_SUCCESS)
+            {
+                // Only add if file exists
+                if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+                {
+                    g_savedConfigs.push_back(path);
+                }
+            }
+        }
+        RegCloseKey(hKey);
+    }
+}
+
+void SaveConfigsToRegistry()
+{
+    HKEY hKey;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY_PATH, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS)
+    {
+        // Clear old values first
+        for (int i = 0; i < MAX_SAVED_CONFIGS; i++)
+        {
+            wchar_t valueName[32];
+            swprintf_s(valueName, L"Config%d", i);
+            RegDeleteValueW(hKey, valueName);
+        }
+        
+        // Save current list
+        for (size_t i = 0; i < g_savedConfigs.size() && i < MAX_SAVED_CONFIGS; i++)
+        {
+            wchar_t valueName[32];
+            swprintf_s(valueName, L"Config%d", (int)i);
+            RegSetValueExW(hKey, valueName, 0, REG_SZ, 
+                (LPBYTE)g_savedConfigs[i].c_str(), 
+                (DWORD)((g_savedConfigs[i].length() + 1) * sizeof(wchar_t)));
+        }
+        RegCloseKey(hKey);
+    }
+}
+
+void SaveCurrentConfig()
+{
+    if (g_configPath.empty()) return;
+    
+    // Check if already saved
+    for (const auto& cfg : g_savedConfigs)
+    {
+        if (_wcsicmp(cfg.c_str(), g_configPath.c_str()) == 0)
+            return; // Already exists
+    }
+    
+    // Add to list (at the beginning)
+    g_savedConfigs.insert(g_savedConfigs.begin(), g_configPath);
+    
+    // Limit to max configs
+    if (g_savedConfigs.size() > MAX_SAVED_CONFIGS)
+        g_savedConfigs.pop_back();
+    
+    SaveConfigsToRegistry();
+    UpdateComboBox();
+}
+
+void RemoveSelectedConfig()
+{
+    int sel = (int)SendMessageW(g_hComboConfigs, CB_GETCURSEL, 0, 0);
+    if (sel == CB_ERR || sel >= (int)g_savedConfigs.size()) return;
+    
+    g_savedConfigs.erase(g_savedConfigs.begin() + sel);
+    SaveConfigsToRegistry();
+    UpdateComboBox();
+    
+    // Clear current selection
+    g_configPath.clear();
+    SetWindowTextW(g_hEditConfig, L"");
+    EnableWindow(g_hBtnConnect, FALSE);
+    EnableWindow(g_hBtnSave, FALSE);
+    EnableWindow(g_hBtnRemove, FALSE);
+}
+
+void UpdateComboBox()
+{
+    if (!g_hComboConfigs) return;
+    
+    SendMessageW(g_hComboConfigs, CB_RESETCONTENT, 0, 0);
+    
+    for (const auto& cfg : g_savedConfigs)
+    {
+        std::wstring displayName = GetFileName(cfg);
+        SendMessageW(g_hComboConfigs, CB_ADDSTRING, 0, (LPARAM)displayName.c_str());
+    }
+}
+
+void SelectConfig(int index)
+{
+    if (index < 0 || index >= (int)g_savedConfigs.size()) return;
+    
+    g_configPath = g_savedConfigs[index];
+    SetWindowTextW(g_hEditConfig, g_configPath.c_str());
+    EnableWindow(g_hBtnConnect, TRUE);
+    EnableWindow(g_hBtnSave, TRUE);
+    EnableWindow(g_hBtnRemove, TRUE);
+    AppendLog(L"Config selected: ");
+    AppendLog(GetFileName(g_configPath).c_str());
+    AppendLog(L"\r\n");
+}
+
 void CreateControls(HWND hWnd)
 {
     g_hBrushBg = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
@@ -133,54 +281,82 @@ void CreateControls(HWND hWnd)
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
+    // Saved configs label
+    HWND hSavedLabel = CreateWindowW(L"STATIC", L"Saved Configs:",
+        WS_CHILD | WS_VISIBLE,
+        20, 15, 120, 20, hWnd, nullptr, hInst, nullptr);
+    SendMessage(hSavedLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+    // Saved configs dropdown
+    g_hComboConfigs = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL,
+        140, 12, 220, 200, hWnd, (HMENU)IDC_COMBO_CONFIGS, hInst, nullptr);
+    SendMessage(g_hComboConfigs, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+    // Remove saved config button
+    g_hBtnRemove = CreateWindowW(L"BUTTON", L"Remove",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        370, 12, 70, 24, hWnd, (HMENU)IDC_BTN_REMOVE, hInst, nullptr);
+    SendMessage(g_hBtnRemove, WM_SETFONT, (WPARAM)hFont, TRUE);
+
     // Config file label
     HWND hLabel = CreateWindowW(L"STATIC", L"Config File (.ovpn):",
         WS_CHILD | WS_VISIBLE,
-        20, 20, 150, 20, hWnd, nullptr, hInst, nullptr);
+        20, 50, 150, 20, hWnd, nullptr, hInst, nullptr);
     SendMessage(hLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Config path textbox
     g_hEditConfig = CreateWindowW(L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | ES_AUTOHSCROLL,
-        20, 45, 350, 25, hWnd, (HMENU)IDC_EDIT_CONFIG, hInst, nullptr);
+        20, 72, 280, 25, hWnd, (HMENU)IDC_EDIT_CONFIG, hInst, nullptr);
     SendMessage(g_hEditConfig, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Browse button
     HWND hBtnBrowse = CreateWindowW(L"BUTTON", L"Browse",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        380, 45, 80, 25, hWnd, (HMENU)IDC_BTN_BROWSE, hInst, nullptr);
+        310, 72, 70, 25, hWnd, (HMENU)IDC_BTN_BROWSE, hInst, nullptr);
     SendMessage(hBtnBrowse, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+    // Save config button
+    g_hBtnSave = CreateWindowW(L"BUTTON", L"Save",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        390, 72, 60, 25, hWnd, (HMENU)IDC_BTN_SAVE, hInst, nullptr);
+    SendMessage(g_hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Connect button
     g_hBtnConnect = CreateWindowW(L"BUTTON", L"Connect",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
-        20, 90, 100, 35, hWnd, (HMENU)IDC_BTN_CONNECT, hInst, nullptr);
+        20, 110, 100, 35, hWnd, (HMENU)IDC_BTN_CONNECT, hInst, nullptr);
     SendMessage(g_hBtnConnect, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Disconnect button
     g_hBtnDisconnect = CreateWindowW(L"BUTTON", L"Disconnect",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
-        130, 90, 100, 35, hWnd, (HMENU)IDC_BTN_DISCONNECT, hInst, nullptr);
+        130, 110, 100, 35, hWnd, (HMENU)IDC_BTN_DISCONNECT, hInst, nullptr);
     SendMessage(g_hBtnDisconnect, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Status label
     g_hStaticStatus = CreateWindowW(L"STATIC", L"Status: Disconnected",
         WS_CHILD | WS_VISIBLE | SS_CENTER,
-        250, 95, 200, 25, hWnd, (HMENU)IDC_STATIC_STATUS, hInst, nullptr);
+        250, 115, 200, 25, hWnd, (HMENU)IDC_STATIC_STATUS, hInst, nullptr);
     SendMessage(g_hStaticStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Log label
     HWND hLogLabel = CreateWindowW(L"STATIC", L"Connection Log:",
         WS_CHILD | WS_VISIBLE,
-        20, 140, 150, 20, hWnd, nullptr, hInst, nullptr);
+        20, 155, 150, 20, hWnd, nullptr, hInst, nullptr);
     SendMessage(hLogLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Log textbox
     g_hEditLog = CreateWindowW(L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
         ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-        20, 165, 440, 180, hWnd, (HMENU)IDC_EDIT_LOG, hInst, nullptr);
+        20, 178, 440, 170, hWnd, (HMENU)IDC_EDIT_LOG, hInst, nullptr);
     SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+    // Load saved configs and populate dropdown
+    LoadSavedConfigs();
+    UpdateComboBox();
 }
 
 void BrowseForConfig(HWND hWnd)
@@ -201,7 +377,15 @@ void BrowseForConfig(HWND hWnd)
         g_configPath = szFile;
         SetWindowTextW(g_hEditConfig, szFile);
         EnableWindow(g_hBtnConnect, TRUE);
-        AppendLog(L"Config file loaded.\r\n");
+        EnableWindow(g_hBtnSave, TRUE);
+        
+        // Clear combo selection since we browsed for a new file
+        SendMessageW(g_hComboConfigs, CB_SETCURSEL, (WPARAM)-1, 0);
+        EnableWindow(g_hBtnRemove, FALSE);
+        
+        AppendLog(L"Config file loaded: ");
+        AppendLog(GetFileName(g_configPath).c_str());
+        AppendLog(L"\r\n");
     }
 }
 
@@ -435,6 +619,24 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             break;
         case IDC_BTN_DISCONNECT:
             DisconnectVPN(hWnd);
+            break;
+        case IDC_BTN_SAVE:
+            SaveCurrentConfig();
+            AppendLog(L"Config saved.\r\n");
+            break;
+        case IDC_BTN_REMOVE:
+            RemoveSelectedConfig();
+            AppendLog(L"Config removed from saved list.\r\n");
+            break;
+        case IDC_COMBO_CONFIGS:
+            if (HIWORD(wParam) == CBN_SELCHANGE)
+            {
+                int sel = (int)SendMessageW(g_hComboConfigs, CB_GETCURSEL, 0, 0);
+                if (sel != CB_ERR)
+                {
+                    SelectConfig(sel);
+                }
+            }
             break;
         }
         break;
